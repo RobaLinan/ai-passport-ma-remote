@@ -31,7 +31,8 @@
 - 首次开机 SoftAP 配网：开放热点 `Passport-XXXX`，浏览器打开
   `http://192.168.4.1`，填写 2.4GHz WiFi、MA 地址/端口/token、bridge 地址/端口。
 - 局域网语音 bridge：Home Assistant Assist STT（Nabu Casa Cloud、本地 Whisper、
-  Wyoming、OpenAI 兼容接口或 Azure）、DeepSeek 意图解析和 MA 播放。
+  Wyoming、OpenAI 兼容接口或 Azure）、DeepSeek 意图解析和 MA 播放；
+  可选的 MCP 服务还能把播放工具直接暴露给 Home Assistant 原生对话代理。
 - 开机和亮屏唤醒时自动解析播放器；空闲调暗、熄屏、按键唤醒深睡；连接 USB 主机时不深睡。
 - `/config` 网页可改 WiFi、MA/bridge 地址、卡片不透明度和电池显示偏移；
   网络配置重启后生效，外观和校准立即生效。
@@ -50,7 +51,7 @@
 
 - `main/`：应用 UI、配置、MA 客户端、WiFi、语音客户端、配网页面和 OTA 服务。
 - `components/bsp/`：FoloToy 板级支持（显示、按键、音频、电量）。
-- `bridge/`：Python 语音 bridge 和部署文档。
+- `bridge/`：Python 语音 bridge、可选 MCP 服务和部署文档。
 - `assets/fonts/`：Noto Sans CJK SC 子集（OFL）和生成脚本。
 - `docs/`：硬件和开发参考资料。
 
@@ -108,16 +109,23 @@ OTA 页面没有鉴权，只应在可信局域网使用。
 - 配好 STT 的 Home Assistant Assist pipeline（Nabu Casa Cloud 或本地 Whisper）
   和长期访问 token。
 - Music Assistant API token。
-- DeepSeek API key，只放在 bridge 上，不要放进设备。
+- DeepSeek API key，供 `/voice`、`/text` 解析意图；可选的 MCP 服务不需要。
+  只放在 bridge 上，不要放进设备。
 
 `MA_PLAYER_ID` 可省略：bridge 会先选正在播放的播放器，其次是有媒体的暂停播放器，
 最后是第一个可用播放器。
 
+### MCP 服务（可选）
+
+`bridge/mcp_server.py` 通过 MCP Streamable HTTP（默认端口 8097）向 Home Assistant 原生对话代理暴露 `play_music` 和 `play_random`。代理直接填 `media_type`、1-3 个 `queries` 以及可选的 `artist`/`shuffle`/`player`，省掉 bridge 内部的 DeepSeek 解析；搜索、流媒体回退和播放器选择与 `/voice` 共用同一套逻辑。
+
+以 `ma-bridge-mcp.service` 运行，在 Home Assistant 里添加 **Model Context Protocol** 集成，地址填 `http://<bridge地址>:8097/mcp`，然后在代理的 AI tools 里启用这两个工具。它只需要 MA token，没有鉴权，只放在可信局域网。
+
 ## 安全
 
 不要提交 `main/secrets.h`、`bridge/.env`、`bridge/secrets/` 或构建产物。
-使用专用 token；如果泄露要及时轮换。配网 AP 只在配网时开放。bridge 目前不校验设备，
-不要直接暴露到公网。
+使用专用 token；如果泄露要及时轮换。配网 AP 只在配网时开放。bridge 和可选的 MCP
+服务都不校验客户端，不要直接暴露到公网。
 
 ## 许可与归属
 

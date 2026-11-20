@@ -36,7 +36,9 @@ It does not decode or play music.
 - SoftAP first-boot setup: an open `Passport-XXXX` AP serves a form at
   `http://192.168.4.1` for 2.4 GHz WiFi, MA host/port/token and bridge host/port.
 - LAN voice bridge: Home Assistant Assist STT (Nabu Casa Cloud, local Whisper,
-  Wyoming, OpenAI-compatible or Azure), DeepSeek intent parsing and MA playback.
+  Wyoming, OpenAI-compatible or Azure), DeepSeek intent parsing and MA playback;
+  an optional MCP server also exposes playback tools to a Home Assistant native
+  conversation agent.
 - Player auto-resolution on boot and screen wake; idle dim, screen off and deep
   sleep with key wake. A connected USB host blocks deep sleep.
 - Web config at `/config` for WiFi, MA/bridge endpoints, card opacity and a
@@ -59,7 +61,7 @@ It does not decode or play music.
 - `main/`: application UI, configuration, MA client, WiFi, voice client, setup
   portal and OTA server.
 - `components/bsp/`: FoloToy board support (display, buttons, audio, battery).
-- `bridge/`: Python voice bridge and deployment documentation.
+- `bridge/`: Python voice bridge, optional MCP server and deployment documentation.
 - `assets/fonts/`: Noto Sans CJK SC subset (OFL) and the generation script.
 - `docs/`: hardware and development references.
 
@@ -121,17 +123,32 @@ DeepSeek and STT provider settings. Keep the bridge on a trusted LAN.
 - A Home Assistant Assist pipeline with STT (Nabu Casa Cloud or local Whisper)
   and a long-lived HA token.
 - A Music Assistant API token.
-- A DeepSeek API key, used only by the bridge; never place it on the device.
+- A DeepSeek API key for `/voice` and `/text` intent parsing; the optional MCP
+  server does not need it. Never place it on the device.
 
 `MA_PLAYER_ID` is optional: the bridge auto-selects the playing player, then a
 paused player with media, then the first usable player.
+
+### MCP server (optional)
+
+`bridge/mcp_server.py` exposes `play_music` and `play_random` over MCP
+Streamable HTTP (default port 8097) for a Home Assistant native conversation
+agent. The agent fills `media_type`, 1-3 `queries`, and optional `artist`,
+`shuffle` and `player`, so the bridge skips its own DeepSeek call; search,
+provider fallback and player selection are shared with `/voice`.
+
+Run it as the `ma-bridge-mcp.service` user service, add the **Model Context
+Protocol** integration in Home Assistant with
+`http://<bridge-host>:8097/mcp`, then enable the two tools for the agent under
+its AI tools settings. It needs only the MA token and has no authentication, so
+keep it on the trusted LAN.
 
 ## Security
 
 Do not commit `main/secrets.h`, `bridge/.env`, `bridge/secrets/` or build output.
 Use dedicated tokens and rotate them if they are exposed. The setup AP is open
-only while provisioning. The bridge does not authenticate the device, so do not
-expose it directly to the internet.
+only while provisioning. The bridge and its optional MCP server do not
+authenticate clients, so do not expose them directly to the internet.
 
 ## License and attribution
 
