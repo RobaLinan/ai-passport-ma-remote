@@ -17,7 +17,7 @@ AI Passport 遥控器的局域网语音 bridge：接收设备上传的 16 kHz �
   - OpenAI 兼容的 `/v1/audio/transcriptions` 接口
   - Azure 语音服务
 - Music Assistant API token
-- DeepSeek API key（AI 服务目前只支持 DeepSeek）
+- DeepSeek API key（供 `/text`、`/voice` 解析意图；可选的 MCP 服务不需要，AI 服务目前只支持 DeepSeek）
 
 ## 选择 STT
 
@@ -61,6 +61,28 @@ chmod 600 .env secrets/*
 
 设备每次按住说话上传 5 秒 PCM（不足补静音）。`DEBUG_AUDIO=1` 会把最后一段存到 `/tmp/last_voice.pcm/.wav` 并打印峰值；默认关闭。
 
+## MCP 服务（可选）
+
+`mcp_server.py` 用 Streamable HTTP 把播放能力作为 MCP 工具暴露给 Home Assistant 原生对话代理，由代理直接填参调用，省掉 bridge 内部的第二次 DeepSeek 解析。多源搜索、流媒体歌手回退和播放器选择与 `/text`、`/voice` 共用同一套 `Bridge.execute_intent()`。
+
+在 bridge 同目录运行（默认端口 `8097`，路径 `/mcp`）：
+
+```bash
+.venv/bin/python mcp_server.py
+```
+
+它只依赖 MA token，不需要 `DEEPSEEK_*` 和 STT 配置。在 HA 中添加 **Model Context Protocol** 集成，地址填 `http://<bridge地址>:8097/mcp`（Streamable HTTP），然后在 DeepSeek 对话代理的 AI tools 里启用 `play_music`、`play_random`。代理会填 `media_type`、1-3 个 `queries`、可选 `artist`/`shuffle`/`player`；中文流派名在 bridge 内做确定性映射，别名/原名候选由工具描述引导生成。
+
+作为 user 服务运行：
+
+```bash
+cp deploy/ma-bridge-mcp.service ~/.config/systemd/user/ma-bridge-mcp.service
+systemctl --user daemon-reload
+systemctl --user enable --now ma-bridge-mcp
+```
+
+HA 会缓存 MCP 工具定义，修改工具名或参数后需要重载 MCP 集成。MCP 服务没有鉴权，和 bridge 一样只放在可信局域网。
+
 ## 自定义意图
 
 DeepSeek 的系统提示词在 `bridge.py` 同目录的 `intent_prompt.txt`；部署时请把这个文件
@@ -103,9 +125,11 @@ Passport 首次开机进入 `Passport-XXXX` 配网热点，在 `192.168.4.1` 填
 
 - 意图提示词（`intent_prompt.txt`）和界面是中文；用 `STT_LANGUAGE` 匹配你的 STT 语言（旧配置里的 `HA_LANGUAGE` 仍兼容）。
 - `ha` 模式下按语言自动挑选 Assist pipeline；`nabucasa` 只接受 Nabu Casa Cloud 引擎，找不到会直接报错并列出可用引擎。
-- 歌手和曲名别名由 DeepSeek 生成译名/原名候选，再在 MA 库里搜索。
+- 支持按名字指定播放器，例如“在客厅播放周杰伦”“书房随便放点音乐”。名字需与 MA 播放器名匹配（先精确、再包含）；指定播放器会覆盖设备和自动选择，名字不存在或不可用会直接报错，不会改到别的房间放。
+- 搜索优先 library；没有匹配时才回退到流媒体源（默认自动发现网易云、再 QQ，可用 `MA_EXTRA_PROVIDERS` 覆盖）。流媒体源的 artist 请求会退化为同名歌单或热门单曲，因为部分 provider 不支持直接播放 artist URI；genre 和随机播放仍只走 library。
+- 歌手和曲名别名由调用方模型生成译名/原名候选（`/text`、`/voice` 用 DeepSeek，MCP 用 HA 代理），再在 MA 库里搜索。
 - 流派播放只使用库里有曲目的音乐流派；MA 会把流派解析成一批随机曲目。MA 没有心情/氛围
   筛选，浪漫、放松这类词会当作同名歌单处理；需要先在 MA 里创建同名歌单。
-- 中文流派词由 DeepSeek 映射成库里的英文流派名（蓝调→Blues、摇滚→Rock 等）。
+- 中文流派词会转成库里的英文流派名（蓝调→Blues、摇滚→Rock 等）：`/text`、`/voice` 由 DeepSeek 完成，MCP 路径由 bridge 内置映射完成。
 - 随机播放优先用最近播放的 track，不足时回退到最近添加并过滤 1–10 分钟。
 - 密钥只从文件或环境变量读取，不要提交到仓库。

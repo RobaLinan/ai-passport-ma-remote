@@ -44,6 +44,8 @@ DEEPSEEK_URL = os.environ.get(
 DEEPSEEK_MODEL = os.environ.get("DEEPSEEK_MODEL", "deepseek-chat")
 DEEPSEEK_KEY_FILE = os.environ.get("DEEPSEEK_KEY_FILE", "secrets/DEEPSEEK_API_KEY")
 DEFAULT_PLAYER_ID = os.environ.get("MA_PLAYER_ID", "").strip()
+MA_EXTRA_PROVIDERS = os.environ.get("MA_EXTRA_PROVIDERS")
+EXTRA_PROVIDER_DOMAINS = ("neteasecloudmusic", "qqmusic")
 BRIDGE_TOKEN = os.environ.get("BRIDGE_TOKEN", "")
 DEBUG_AUDIO = os.environ.get("DEBUG_AUDIO", "0") in ("1", "true", "yes")
 PORT = int(os.environ.get("PORT", "8096"))
@@ -103,6 +105,92 @@ def pcm_to_wav(pcm: bytes) -> bytes:
     return buf.getvalue()
 
 
+def normalize_name(value: str) -> str:
+    return "".join(str(value).casefold().split())
+
+
+GENRE_ALIASES = {
+    "蓝调": "Blues",
+    "布鲁斯": "Blues",
+    "摇滚": "Rock",
+    "摇滚乐": "Rock",
+    "爵士": "Jazz",
+    "爵士乐": "Jazz",
+    "古典": "Classical",
+    "古典乐": "Classical",
+    "流行": "Pop",
+    "流行音乐": "Pop",
+    "民谣": "Folk",
+    "电子": "Electronic",
+    "电子乐": "Electronic",
+    "乡村": "Country",
+    "灵魂": "Soul",
+    "灵魂乐": "Soul",
+    "节奏布鲁斯": "R&b",
+    "r&b": "R&b",
+    "说唱": "Hip Hop",
+    "嘻哈": "Hip Hop",
+    "金属": "Metal",
+    "朋克": "Punk",
+    "雷鬼": "Reggae",
+    "拉丁": "Latin",
+    "新世纪": "New Age",
+    "圣诞": "Christmas Music",
+    "原声": "Soundtrack",
+    "影视原声": "Soundtrack",
+    "舞曲": "Dance",
+    "实验音乐": "Experimental",
+    "华语流行": "华语流行音乐",
+}
+GENRE_ALIAS_MAP = {normalize_name(key): value for key, value in GENRE_ALIASES.items()}
+
+
+def normalize_intent(intent: dict) -> dict:
+    if not isinstance(intent, dict):
+        raise RuntimeError(f"unsupported intent payload: {intent}")
+    if intent.get("intent") not in ("play_media", "play_random", "unsupported"):
+        raise RuntimeError(f"unsupported intent payload: {intent}")
+    if intent.get("intent") == "play_media":
+        if intent.get("media_type") not in MEDIA_TYPE_KEYS:
+            raise RuntimeError(f"bad media_type: {intent.get('media_type')}")
+        raw_queries = intent.get("queries")
+        if not raw_queries:
+            raw_queries = [intent.get("query", "")]
+        if not isinstance(raw_queries, (list, tuple)):
+            raw_queries = [raw_queries]
+        queries = []
+        for item in raw_queries:
+            value = str(item).strip()
+            if value and value not in queries:
+                queries.append(value)
+        if intent["media_type"] == "genre":
+            queries = [GENRE_ALIAS_MAP.get(normalize_name(q), q) for q in queries]
+            deduped = []
+            for query in queries:
+                if query not in deduped:
+                    deduped.append(query)
+            queries = deduped
+        if not queries:
+            raise RuntimeError("empty query")
+        intent["queries"] = queries[:3]
+        media_type = intent["media_type"]
+        artist = str(intent.get("artist") or "").strip()
+        if artist and media_type in ("track", "album"):
+            intent["artist"] = artist
+        else:
+            intent.pop("artist", None)
+        shuffle = intent.get("shuffle")
+        if isinstance(shuffle, str):
+            shuffle = shuffle.strip().lower() in ("1", "true", "yes", "on")
+        intent["shuffle"] = bool(shuffle) and media_type != "track"
+    player = intent.get("player")
+    if isinstance(player, str) and player.strip():
+        intent["player"] = player.strip()[:60]
+    else:
+        intent.pop("player", None)
+    return intent
+
+
 def wyoming_dump(event: dict, payload: bytes = b"") -> bytes:
     return (json.dumps(event, ensure_ascii=False) + "\n").encode() + payload
 
@@ -119,77 +207,94 @@ async def read_wyoming_event(reader: asyncio.StreamReader):
 
 
 class Bridge:
-    def __init__(self):
-        self.ha_token = (
-            read_secret("HA_TOKEN", "HA_TOKEN_FILE", HA_TOKEN_FILE)
-            if STT_PROVIDER in ("ha", "nabucasa")
-            else ""
-        )
-        self.azure_key = (
-            read_secret(
-                "AZURE_SPEECH_KEY", "AZURE_SPEECH_KEY_FILE", AZURE_SPEECH_KEY_FILE
-            )
-            if STT_PROVIDER == "azure"
-            else ""
-        )
-        self.openai_key = (
-            read_optional_secret(
-                "OPENAI_STT_API_KEY", "OPENAI_STT_KEY_FILE", OPENAI_STT_KEY_FILE
-            )
-            if STT_PROVIDER == "openai"
-            else ""
-        )
+    def __init__(self, playback_only: bool = False):
+        self.playback_only = playback_only
         self.ma_token = read_secret("MA_TOKEN", "MA_TOKEN_FILE", MA_TOKEN_FILE)
-        self.deepseek_key = read_secret(
-            "DEEPSEEK_API_KEY", "DEEPSEEK_API_KEY_FILE", DEEPSEEK_KEY_FILE
-        )
+        if playback_only:
+            self.ha_token = self.azure_key = self.openai_key = self.deepseek_key = ""
+        else:
+            self.ha_token = (
+                read_secret("HA_TOKEN", "HA_TOKEN_FILE", HA_TOKEN_FILE)
+                if STT_PROVIDER in ("ha", "nabucasa")
+                else ""
+            )
+            self.azure_key = (
+                read_secret(
+                    "AZURE_SPEECH_KEY", "AZURE_SPEECH_KEY_FILE", AZURE_SPEECH_KEY_FILE
+                )
+                if STT_PROVIDER == "azure"
+                else ""
+            )
+            self.openai_key = (
+                read_optional_secret(
+                    "OPENAI_STT_API_KEY", "OPENAI_STT_KEY_FILE", OPENAI_STT_KEY_FILE
+                )
+                if STT_PROVIDER == "openai"
+                else ""
+            )
+            self.deepseek_key = read_secret(
+                "DEEPSEEK_API_KEY", "DEEPSEEK_API_KEY_FILE", DEEPSEEK_KEY_FILE
+            )
         self.session: ClientSession | None = None
         self.pipeline_id: str | None = None
         self.pipeline_name = ""
         self.intent_prompt = ""
+        self.extra_providers: list[str] | None = None
 
     async def start(self):
-        self.intent_prompt = load_intent_prompt()
-        log.info(
-            "intent prompt: %s (%d chars)", INTENT_PROMPT_FILE, len(self.intent_prompt)
-        )
-        if STT_PROVIDER not in STT_PROVIDERS:
-            raise RuntimeError(
-                f"unknown STT_PROVIDER '{STT_PROVIDER}' (use one of: {', '.join(STT_PROVIDERS)})"
+        if not self.playback_only:
+            self.intent_prompt = load_intent_prompt()
+            log.info(
+                "intent prompt: %s (%d chars)",
+                INTENT_PROMPT_FILE,
+                len(self.intent_prompt),
             )
+            if STT_PROVIDER not in STT_PROVIDERS:
+                raise RuntimeError(
+                    f"unknown STT_PROVIDER '{STT_PROVIDER}' "
+                    f"(use one of: {', '.join(STT_PROVIDERS)})"
+                )
         if not self.ma_token:
             raise RuntimeError("MA token is required (MA_TOKEN or MA_TOKEN_FILE)")
-        if not self.deepseek_key:
-            raise RuntimeError(
-                "DeepSeek key is required (DEEPSEEK_API_KEY or DEEPSEEK_API_KEY_FILE)"
-            )
-        if STT_PROVIDER in ("ha", "nabucasa"):
-            if not HA_URL:
+        if not self.playback_only:
+            if not self.deepseek_key:
                 raise RuntimeError(
-                    "HA_URL is required for STT_PROVIDER=ha/nabucasa "
-                    "(for example http://homeassistant.local:8123)"
+                    "DeepSeek key is required (DEEPSEEK_API_KEY or DEEPSEEK_API_KEY_FILE)"
                 )
-            if not self.ha_token:
-                raise RuntimeError("HA token is required (HA_TOKEN or HA_TOKEN_FILE)")
-        elif STT_PROVIDER == "azure":
-            if not (AZURE_SPEECH_REGION or AZURE_SPEECH_ENDPOINT):
-                raise RuntimeError(
-                    "AZURE_SPEECH_REGION or AZURE_SPEECH_ENDPOINT is required for STT_PROVIDER=azure"
-                )
-            if not self.azure_key:
-                raise RuntimeError(
-                    "Azure Speech key is required (AZURE_SPEECH_KEY or AZURE_SPEECH_KEY_FILE)"
-                )
-        elif STT_PROVIDER == "openai":
-            if not OPENAI_STT_URL:
-                raise RuntimeError(
-                    "OPENAI_STT_URL is required for STT_PROVIDER=openai "
-                    "(for example http://127.0.0.1:8080/v1/audio/transcriptions)"
-                )
+            if STT_PROVIDER in ("ha", "nabucasa"):
+                if not HA_URL:
+                    raise RuntimeError(
+                        "HA_URL is required for STT_PROVIDER=ha/nabucasa "
+                        "(for example http://homeassistant.local:8123)"
+                    )
+                if not self.ha_token:
+                    raise RuntimeError(
+                        "HA token is required (HA_TOKEN or HA_TOKEN_FILE)"
+                    )
+            elif STT_PROVIDER == "azure":
+                if not (AZURE_SPEECH_REGION or AZURE_SPEECH_ENDPOINT):
+                    raise RuntimeError(
+                        "AZURE_SPEECH_REGION or AZURE_SPEECH_ENDPOINT is required "
+                        "for STT_PROVIDER=azure"
+                    )
+                if not self.azure_key:
+                    raise RuntimeError(
+                        "Azure Speech key is required "
+                        "(AZURE_SPEECH_KEY or AZURE_SPEECH_KEY_FILE)"
+                    )
+            elif STT_PROVIDER == "openai":
+                if not OPENAI_STT_URL:
+                    raise RuntimeError(
+                        "OPENAI_STT_URL is required for STT_PROVIDER=openai "
+                        "(for example http://127.0.0.1:8080/v1/audio/transcriptions)"
+                    )
         self.session = ClientSession(timeout=ClientTimeout(total=45))
-        if STT_PROVIDER in ("ha", "nabucasa"):
+        if not self.playback_only and STT_PROVIDER in ("ha", "nabucasa"):
             await self.discover_pipeline()
-        log.info("STT provider: %s (%s)", STT_PROVIDER, STT_LANGUAGE)
+        if self.playback_only:
+            log.info("playback-only mode: intent parsing and STT disabled")
+        else:
+            log.info("STT provider: %s (%s)", STT_PROVIDER, STT_LANGUAGE)
 
     async def stop(self):
         if self.session:
@@ -475,6 +580,8 @@ class Bridge:
                 raise RuntimeError(f"MA {command} bad JSON: {exc}") from exc
 
     async def parse_intent(self, text: str):
+        if not self.intent_prompt:
+            raise RuntimeError("intent parsing is not enabled on this instance")
         payload = {
             "model": DEEPSEEK_MODEL,
             "messages": [
@@ -497,112 +604,129 @@ class Bridge:
                 raise RuntimeError(f"DeepSeek HTTP {resp.status}: {body[:200]}")
             data = json.loads(body)
         content = data["choices"][0]["message"]["content"]
-        intent = json.loads(content)
-        if not isinstance(intent, dict):
-            raise RuntimeError(f"unsupported intent payload: {intent}")
-        if intent.get("intent") not in ("play_media", "play_random", "unsupported"):
-            raise RuntimeError(f"unsupported intent payload: {intent}")
-        if intent.get("intent") == "play_media":
-            if intent.get("media_type") not in MEDIA_TYPE_KEYS:
-                raise RuntimeError(f"bad media_type: {intent.get('media_type')}")
-            raw_queries = intent.get("queries")
-            if not raw_queries:
-                raw_queries = [intent.get("query", "")]
-            if not isinstance(raw_queries, (list, tuple)):
-                raw_queries = [raw_queries]
-            queries = []
-            for item in raw_queries:
-                value = str(item).strip()
-                if value and value not in queries:
-                    queries.append(value)
-            if not queries:
-                raise RuntimeError("empty query")
-            intent["queries"] = queries[:3]
-            media_type = intent["media_type"]
-            artist = str(intent.get("artist") or "").strip()
-            if artist and media_type in ("track", "album"):
-                intent["artist"] = artist
-            else:
-                intent.pop("artist", None)
-            shuffle = intent.get("shuffle")
-            if isinstance(shuffle, str):
-                shuffle = shuffle.strip().lower() in ("1", "true", "yes", "on")
-            intent["shuffle"] = bool(shuffle) and media_type != "track"
-        return intent
+        return normalize_intent(json.loads(content))
 
-    async def resolve_target(self, player_id: str | None, queue_id: str | None):
-        pid = (player_id or "").strip()
-        if not pid:
-            players = await self.ma_call(
-                "players/all", {"return_unavailable": False}
-            )
-            usable = [
+    async def resolve_player_by_name(self, name: str):
+        players = await self.ma_call("players/all", {"return_unavailable": True})
+        needle = normalize_name(name)
+        usable = [
+            item
+            for item in (players or [])
+            if item.get("player_id")
+            and item.get("enabled", True)
+            and item.get("name")
+        ]
+        matches = [item for item in usable if normalize_name(item["name"]) == needle]
+        if not matches and needle:
+            matches = [
                 item
-                for item in (players or [])
-                if item.get("available")
-                and item.get("enabled", True)
-                and not item.get("private")
-                and not item.get("hide_in_ui")
+                for item in usable
+                if needle in normalize_name(item["name"])
+                or normalize_name(item["name"]) in needle
             ]
-            if not usable:
-                raise RuntimeError("no usable MA player found")
+        if not matches:
+            names = sorted({str(item.get("name")) for item in usable})
+            raise RuntimeError(
+                f"no MA player named '{name}' (available: {', '.join(names)})"
+            )
+        matches.sort(
+            key=lambda item: (
+                not item.get("available"),
+                len(str(item.get("name", ""))),
+            )
+        )
+        chosen = matches[0]
+        if not chosen.get("available"):
+            raise RuntimeError(f"MA player '{chosen.get('name')}' is not available")
+        log.info(
+            "voice-selected player %s (%s)", chosen.get("name"), chosen["player_id"]
+        )
+        return chosen["player_id"]
 
-            def is_group(item):
-                return item.get("type") == "group" or bool(item.get("group_childs"))
-
-            def has_media(item):
-                return bool(item.get("current_media"))
-
-            configured = DEFAULT_PLAYER_ID.strip()
-            if configured:
-                pid = next(
-                    (
-                        item["player_id"]
-                        for item in usable
-                        if item.get("player_id") == configured
-                    ),
-                    "",
-                )
-                if not pid:
-                    log.warning(
-                        "MA_PLAYER_ID %s not found or unavailable; auto-selecting",
-                        configured,
-                    )
+    async def resolve_target(
+        self,
+        player_id: str | None,
+        queue_id: str | None,
+        player_name: str = "",
+    ):
+        if player_name:
+            pid = await self.resolve_player_by_name(player_name)
+            # play on the named player's own queue; the shared group queue would
+            # otherwise redirect a room request to the whole group
+            return pid, pid
+        else:
+            pid = (player_id or "").strip()
             if not pid:
-                best = next(
-                    (item for item in usable if is_group(item) and has_media(item)),
-                    None,
+                players = await self.ma_call(
+                    "players/all", {"return_unavailable": False}
                 )
-                if best is None:
-                    best = next(
+                usable = [
+                    item
+                    for item in (players or [])
+                    if item.get("available")
+                    and item.get("enabled", True)
+                    and not item.get("private")
+                    and not item.get("hide_in_ui")
+                ]
+                if not usable:
+                    raise RuntimeError("no usable MA player found")
+
+                def is_group(item):
+                    return item.get("type") == "group" or bool(item.get("group_childs"))
+
+                def has_media(item):
+                    return bool(item.get("current_media"))
+
+                configured = DEFAULT_PLAYER_ID.strip()
+                if configured:
+                    pid = next(
                         (
-                            item
+                            item["player_id"]
                             for item in usable
-                            if item.get("playback_state") == "playing"
+                            if item.get("player_id") == configured
                         ),
+                        "",
+                    )
+                    if not pid:
+                        log.warning(
+                            "MA_PLAYER_ID %s not found or unavailable; auto-selecting",
+                            configured,
+                        )
+                if not pid:
+                    best = next(
+                        (item for item in usable if is_group(item) and has_media(item)),
                         None,
                     )
-                if best is None:
-                    best = next(
-                        (
-                            item
-                            for item in usable
-                            if item.get("playback_state") == "paused"
-                            and has_media(item)
-                        ),
-                        None,
+                    if best is None:
+                        best = next(
+                            (
+                                item
+                                for item in usable
+                                if item.get("playback_state") == "playing"
+                            ),
+                            None,
+                        )
+                    if best is None:
+                        best = next(
+                            (
+                                item
+                                for item in usable
+                                if item.get("playback_state") == "paused"
+                                and has_media(item)
+                            ),
+                            None,
+                        )
+                    if best is None:
+                        best = next((item for item in usable if is_group(item)), None)
+                    if best is None:
+                        best = usable[0]
+                    pid = best["player_id"]
+                    log.info(
+                        "auto-selected player %s (%s, %s)",
+                        best.get("name"),
+                        pid,
+                        best.get("playback_state"),
                     )
-                if best is None:
-                    best = next((item for item in usable if is_group(item)), None)
-                if best is None:
-                    best = usable[0]
-                pid = best["player_id"]
-                log.info(
-                    "auto-selected player %s (%s, %s)",
-                    best.get("name"),
-                    pid,
-                    best.get("playback_state"),
-                )
         if queue_id:
             return pid, queue_id.strip()
         try:
@@ -615,6 +739,86 @@ class Bridge:
             log.warning("active queue lookup failed for %s: %s", pid, exc)
         return pid, pid
 
+    async def extra_search_providers(self) -> list[str]:
+        if self.extra_providers is not None:
+            return self.extra_providers
+        if MA_EXTRA_PROVIDERS is not None:
+            self.extra_providers = [
+                item.strip() for item in MA_EXTRA_PROVIDERS.split(",") if item.strip()
+            ]
+            log.info("extra search providers (configured): %s", self.extra_providers)
+            return self.extra_providers
+
+        self.extra_providers = []
+        try:
+            providers = await self.ma_call("config/providers", {})
+        except Exception as exc:  # noqa: BLE001
+            log.warning("provider discovery failed: %s", exc)
+            return self.extra_providers
+        by_domain = {}
+        for item in providers or []:
+            if (
+                item.get("enabled", True)
+                and item.get("status") == "loaded"
+                and item.get("domain")
+                and item.get("instance_id")
+            ):
+                by_domain.setdefault(item["domain"], item["instance_id"])
+        self.extra_providers = [
+            by_domain[domain] for domain in EXTRA_PROVIDER_DOMAINS if domain in by_domain
+        ]
+        log.info("extra search providers: %s", self.extra_providers)
+        return self.extra_providers
+
+    async def resolve_provider_artist(self, provider_id: str, queries: list[str], norm):
+        playlists = []
+        for query in queries:
+            result = await self.ma_call(
+                "music/search",
+                {
+                    "search_query": query,
+                    "media_types": ["playlist"],
+                    "providers": [provider_id],
+                    "limit": 8,
+                },
+            )
+            items = [
+                item for item in (result.get("playlists") or []) if item.get("uri")
+            ]
+            exact = next(
+                (item for item in items if norm(item.get("name", "")) == norm(query)),
+                None,
+            )
+            if exact is not None:
+                return [exact["uri"]], exact, "playlist", items
+            playlists.extend(items)
+        for query in queries:
+            needle = norm(query)
+            for item in playlists:
+                name = norm(item.get("name", ""))
+                if needle in name or name in needle:
+                    return [item["uri"]], item, "playlist", playlists
+
+        tracks = []
+        for query in queries:
+            result = await self.ma_call(
+                "music/search",
+                {
+                    "search_query": query,
+                    "media_types": ["track"],
+                    "providers": [provider_id],
+                    "limit": 10,
+                },
+            )
+            tracks = [
+                item for item in (result.get("tracks") or []) if item.get("uri")
+            ][:10]
+            if tracks:
+                break
+        if tracks:
+            return [item["uri"] for item in tracks], tracks[0], "tracks", tracks
+        return [], None, None, []
+
     async def run_command(
         self,
         text: str,
@@ -625,18 +829,30 @@ class Bridge:
         text = (text or "").strip()
         if not text:
             return {"ok": False, "error": "empty text"}
-
         intent = await self.parse_intent(text)
+        return await self.execute_intent(intent, player_id, queue_id, dry_run, text)
+
+    async def execute_intent(
+        self,
+        intent: dict,
+        player_id: str | None = None,
+        queue_id: str | None = None,
+        dry_run: bool = False,
+        transcript: str | None = None,
+    ) -> dict:
+        intent = normalize_intent(intent)
+        transcript = transcript or ""
         if intent.get("intent") == "unsupported":
             return {
                 "ok": False,
-                "transcript": text,
+                "transcript": transcript,
                 "intent": "unsupported",
                 "error": "unsupported command (voice plays artist/album/track/genre/playlist)",
             }
+        player_name = str(intent.get("player") or "").strip()
 
         if intent.get("intent") == "play_random":
-            pid, qid = await self.resolve_target(player_id, queue_id)
+            pid, qid = await self.resolve_target(player_id, queue_id, player_name)
             played = await self.ma_call(
                 "music/recently_played_items", {"limit": 100}
             )
@@ -658,14 +874,14 @@ class Bridge:
             if not valid:
                 return {
                     "ok": False,
-                    "transcript": text,
+                    "transcript": transcript,
                     "intent": intent,
                     "error": "no tracks in library",
                 }
             selected = random.choice(valid)
             response = {
                 "ok": True,
-                "transcript": text,
+                "transcript": transcript,
                 "intent": intent,
                 "player_id": pid,
                 "queue_id": qid,
@@ -698,7 +914,7 @@ class Bridge:
         queries = intent["queries"]
         artist_hint = intent.get("artist") or ""
         shuffle = bool(intent.get("shuffle"))
-        pid, qid = await self.resolve_target(player_id, queue_id)
+        pid, qid = await self.resolve_target(player_id, queue_id, player_name)
         key = MEDIA_TYPE_KEYS[media_type]
 
         def norm(value: str) -> str:
@@ -741,27 +957,16 @@ class Bridge:
             artists = artists_of(item)
             if artists:
                 entry["artists"] = artists
+            if item.get("provider"):
+                entry["provider"] = item.get("provider")
             return entry
 
-        track_hit = None
-        if media_type == "track" and artist_hint:
-            for query in queries:
-                try:
-                    hit = await self.ma_call(
-                        "music/track_by_name",
-                        {"track_name": query, "artist_name": artist_hint},
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    log.warning(
-                        "track_by_name failed for %r/%r: %s",
-                        query,
-                        artist_hint,
-                        exc,
-                    )
-                    hit = None
-                if isinstance(hit, dict) and hit.get("uri"):
-                    track_hit = hit
-                    break
+        def provider_of(item: dict) -> str:
+            value = item.get("provider")
+            if value:
+                return value
+            uri = str(item.get("uri") or "")
+            return uri.split("://", 1)[0] if "://" in uri else "library"
 
         searches = []
         all_items = []
@@ -776,9 +981,38 @@ class Bridge:
                     seen_uris.add(uri)
                     all_items.append(item)
 
-        if track_hit:
-            seen_uris.add(track_hit["uri"])
-            all_items.append(track_hit)
+        def select_from(tier_searches):
+            exact = [
+                item
+                for query, items in tier_searches
+                for item in items
+                if norm(item.get("name", "")) == norm(query)
+            ]
+            chosen = pick_exact(exact)
+            if chosen is None:
+                if media_type in ("track", "album", "genre"):
+                    partial = [
+                        item
+                        for query, items in tier_searches
+                        for item in items
+                        if norm(item.get("name", "")).startswith(norm(query))
+                    ]
+                else:
+                    partial = [
+                        item
+                        for query, items in tier_searches
+                        for item in items
+                        if norm(query) in norm(item.get("name", ""))
+                        or norm(item.get("name", "")) in norm(query)
+                    ]
+                chosen = pick_partial(partial)
+            return chosen
+
+        selected = None
+        selected_provider = "library"
+        play_items: list[str] = []
+        resolved_media_type = media_type
+
         if media_type == "genre":
             try:
                 genres = await self.ma_call(
@@ -801,60 +1035,130 @@ class Bridge:
                     or norm(item.get("name", "")).startswith(needle)
                 ]
                 add_items(query, items)
+            selected = select_from(searches)
+            if selected is not None:
+                play_items = [selected["uri"]]
         else:
-            for query in queries:
-                result = await self.ma_call(
-                    "music/search",
-                    {
-                        "search_query": query,
-                        "media_types": [media_type],
-                        "providers": ["library"],
-                        "limit": 8,
-                    },
-                )
-                add_items(query, result.get(key) or [])
+            provider_ids = ["library"] + await self.extra_search_providers()
+            for provider_id in provider_ids:
+                tier_searches = []
 
-        selected = track_hit
-        if selected is None:
-            exact = [
-                item
-                for query, items in searches
-                for item in items
-                if norm(item.get("name", "")) == norm(query)
-            ]
-            selected = pick_exact(exact)
-        if selected is None:
-            if media_type in ("track", "album", "genre"):
-                partial = [
-                    item
-                    for query, items in searches
-                    for item in items
-                    if norm(item.get("name", "")).startswith(norm(query))
-                ]
-            else:
-                partial = [
-                    item
-                    for query, items in searches
-                    for item in items
-                    if norm(query) in norm(item.get("name", ""))
-                    or norm(item.get("name", "")) in norm(query)
-                ]
-            selected = pick_partial(partial)
-        if (
-            selected is None
-            and media_type not in ("track", "album", "genre")
-            and searches
-            and searches[0][1]
-        ):
-            selected = searches[0][1][0]
+                if provider_id == "library" and media_type == "track" and artist_hint:
+                    for query in queries:
+                        try:
+                            hit = await self.ma_call(
+                                "music/track_by_name",
+                                {"track_name": query, "artist_name": artist_hint},
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            log.warning(
+                                "track_by_name failed for %r/%r: %s",
+                                query,
+                                artist_hint,
+                                exc,
+                            )
+                            hit = None
+                        if isinstance(hit, dict) and hit.get("uri"):
+                            selected = hit
+                            selected_provider = provider_of(hit)
+                            play_items = [hit["uri"]]
+                            if hit["uri"] not in seen_uris:
+                                seen_uris.add(hit["uri"])
+                                all_items.append(hit)
+                            break
+                    if selected is not None:
+                        break
+
+                try:
+                    for query in queries:
+                        result = await self.ma_call(
+                            "music/search",
+                            {
+                                "search_query": query,
+                                "media_types": [media_type],
+                                "providers": [provider_id],
+                                "limit": 8,
+                            },
+                        )
+                        items = result.get(key) or []
+                        items = [item for item in items if item.get("uri")]
+                        tier_searches.append((query, items))
+                        for item in items:
+                            uri = item["uri"]
+                            if uri not in seen_uris:
+                                seen_uris.add(uri)
+                                all_items.append(item)
+                except Exception as exc:  # noqa: BLE001
+                    if provider_id == "library":
+                        raise
+                    log.warning(
+                        "provider %s search failed, trying next: %s", provider_id, exc
+                    )
+                    continue
+
+                chosen = select_from(tier_searches)
+                if (
+                    chosen is None
+                    and provider_id == "library"
+                    and media_type in ("artist", "playlist")
+                    and tier_searches
+                    and tier_searches[0][1]
+                ):
+                    chosen = tier_searches[0][1][0]
+                if chosen is None:
+                    continue
+
+                chosen_provider = provider_of(chosen)
+                if media_type == "artist" and chosen_provider != "library":
+                    try:
+                        (
+                            provider_items,
+                            provider_selected,
+                            provider_type,
+                            provider_candidates,
+                        ) = await self.resolve_provider_artist(
+                            chosen_provider, queries, norm
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning(
+                            "provider %s artist fallback failed: %s",
+                            chosen_provider,
+                            exc,
+                        )
+                        continue
+                    if not provider_items:
+                        log.info(
+                            "provider %s artist %s has no playable fallback; "
+                            "trying next provider",
+                            chosen_provider,
+                            queries,
+                        )
+                        continue
+                    play_items = provider_items
+                    selected = provider_selected
+                    selected_provider = chosen_provider
+                    resolved_media_type = provider_type
+                    for item in provider_candidates:
+                        uri = item.get("uri")
+                        if uri and uri not in seen_uris:
+                            seen_uris.add(uri)
+                            all_items.append(item)
+                    break
+
+                selected = chosen
+                selected_provider = chosen_provider
+                play_items = [chosen["uri"]]
+                break
 
         response = {
             "ok": True,
-            "transcript": text,
+            "transcript": transcript,
             "intent": intent,
+            "provider": selected_provider if selected is not None else None,
             "player_id": pid,
             "queue_id": qid,
             "media_type": media_type,
+            "resolved_media_type": resolved_media_type,
             "artist": artist_hint,
             "shuffle": shuffle,
             "queries": queries,
@@ -863,10 +1167,10 @@ class Bridge:
             "candidates": [describe(item) for item in all_items[:5]],
             "selected": describe(selected) if selected else None,
         }
-        if selected is None:
+        if selected is None or not play_items:
             response["ok"] = False
             response["error"] = (
-                f"no {media_type} matched {queries}"
+                f"no playable {media_type} matched {queries}"
                 + (f" by {artist_hint}" if artist_hint else "")
             )
             return response
@@ -876,17 +1180,20 @@ class Bridge:
 
         play_args = {
             "queue_id": qid,
-            "media": selected["uri"],
+            "media": play_items[0] if len(play_items) == 1 else play_items,
             "option": "play",
         }
         if shuffle:
             play_args["shuffle"] = True
         await self.ma_call("player_queues/play_media", play_args)
         response["played"] = True
+        display_name = (
+            queries[0]
+            if resolved_media_type == "tracks" and media_type == "artist"
+            else selected.get("name")
+        )
         response["display"] = (
-            f"随机播放 {selected.get('name')}"
-            if shuffle
-            else f"正在播放 {selected.get('name')}"
+            f"随机播放 {display_name}" if shuffle else f"正在播放 {display_name}"
         )
         return response
 

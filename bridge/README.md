@@ -24,7 +24,8 @@ voice.
   - Any OpenAI-compatible `/v1/audio/transcriptions` endpoint
   - Azure Speech
 - A Music Assistant API token
-- A DeepSeek API key (DeepSeek is the only supported LLM for now)
+- A DeepSeek API key (for `/text` and `/voice`; the optional MCP server does not
+  need it — DeepSeek is the only supported LLM for now)
 
 ## Choosing STT
 
@@ -73,6 +74,40 @@ take precedence over files).
 The device sends 5 seconds of PCM per press-to-talk gesture (padded with silence).
 `DEBUG_AUDIO=1` saves the last clip to `/tmp/last_voice.pcm`/`.wav` and logs the
 peak/RMS; it is off by default.
+
+## MCP server (optional)
+
+`mcp_server.py` exposes playback over the Model Context Protocol (Streamable
+HTTP) so a Home Assistant native conversation agent can pass a structured
+intent directly, without a second LLM call in the bridge. Multi-source search,
+provider artist fallback and player selection are shared with `/text` and
+`/voice` through `Bridge.execute_intent()`.
+
+Run it next to the bridge (default port `8097`, endpoint `/mcp`):
+
+```bash
+.venv/bin/python mcp_server.py
+```
+
+It only needs the MA token; `DEEPSEEK_*` and STT settings are ignored. In Home
+Assistant, add the **Model Context Protocol** integration with URL
+`http://<bridge-host>:8097/mcp` (Streamable HTTP), then enable the `play_music`
+and `play_random` tools for the conversation agent under its AI tools settings.
+The agent fills `media_type`, 1-3 `queries`, optional `artist`, `shuffle` and
+`player`; Chinese genre names are normalized in the bridge, and alias/original
+name candidates are guided by the tool description.
+
+As a user service:
+
+```bash
+cp deploy/ma-bridge-mcp.service ~/.config/systemd/user/ma-bridge-mcp.service
+systemctl --user daemon-reload
+systemctl --user enable --now ma-bridge-mcp
+```
+
+Home Assistant caches MCP tool definitions; reload the MCP integration after
+changing tool names or parameters. The MCP server has no authentication, so
+keep it on the trusted LAN like the bridge.
 
 ## Customizing intents
 
@@ -131,10 +166,22 @@ auto-detection. The device also re-resolves its own target on boot and screen wa
   to your STT language (the old `HA_LANGUAGE` still works).
 - `ha` picks an Assist pipeline by language; `nabucasa` only accepts the Nabu
   Casa Cloud engine and fails with the available engine list if none matches.
-- Artist and track aliases are handled by asking DeepSeek for translated/original
-  candidate names before searching the MA library.
+- Voice can target a player by name, for example "play music in the living room"
+  or "play something in the study". The name must match an MA player name (exact
+  first, then contains); an explicitly named player overrides the device/auto
+  target, and an unavailable or unknown name returns an error instead of playing
+  elsewhere.
+- Search is library-first. Optional streaming providers (NetEase Cloud Music,
+  then QQ Music, or `MA_EXTRA_PROVIDERS`) are used only when the library has no
+  match. Artist requests on a streaming provider fall back to an artist playlist
+  or the top tracks, because some providers cannot play artist URIs directly.
+  Genre and random playback stay library-only.
+- Artist and track aliases are handled by the calling LLM (DeepSeek for
+  `/text`/`/voice`; the Home Assistant agent for MCP) by providing
+  translated/original candidate names before searching the MA library.
 - Genre playback uses the music genres that actually have tracks in the library;
-  MA resolves a genre to a randomized set of tracks. MA has no mood/atmosphere
+  Chinese genre names are normalized to MA's English names in the bridge. MA
+  resolves a genre to a randomized set of tracks. MA has no mood/atmosphere
   filter: mood words are treated as playlist names, so create a playlist with
   that name (for example "romantic" or "relaxing") to use them.
 - Random playback uses the recently played tracks, falling back to recently added
